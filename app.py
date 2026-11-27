@@ -1,0 +1,278 @@
+"""Three-tab, local Gradio demonstration of the completed legal QA experiments."""
+
+import html
+import json
+import logging
+import os
+import zipfile
+from functools import partial
+from pathlib import Path
+from urllib.parse import urlparse
+
+os.environ["GRADIO_ANALYTICS_ENABLED"] = "False"
+os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+os.environ.setdefault("MPLCONFIGDIR", str(Path(__file__).resolve().parent / ".cache" / "matplotlib"))
+
+import gradio as gr
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import pandas as pd
+
+from config import DATA_DIR, MODEL_DIRS
+from inference import ModelLoadingError, get_engine, validate_question
+
+DISCLAIMER = (
+    "**Academic research demonstration — not legal advice.** These small experimental "
+    "models can generate incorrect or invented answers. Retrieved passages are search "
+    "results, not verified supporting citations. Do not rely on this application for legal decisions."
+)
+RETRIEVAL_NOTE = (
+    "BM25 ranks text similarity, not legal validity. The passages below are **not verified "
+    "supporting citations**. Only the displayed token excerpts were supplied to M3."
+)
+LIMITATIONS = """
+- The corpus contains QA-derived excerpts from NSW and Commonwealth court decisions,
+  not complete judgments or a comprehensive, current legal collection.
+- The corpus includes source passages associated with held-out questions; QA pairs are
+  never indexed. Retrieval diagnostics may be optimistic relative to a full-judgment corpus.
+- The 512-token budget can remove answer-bearing text, even when retrieval finds the gold passage.
+- M1 and M2 used only 1,175 training QA pairs, expanded into question-only and question-with-context formats.
+  M3 reuses M2 without further training. All models can hallucinate or repeat text.
+- Exact Match, Token F1 and the notebook's normalized ROUGE-L variant measure text overlap,
+  not factual or legal correctness. New questions have no reference-based quality scores.
+- Five cases were deliberately selected for error analysis and are not a random sample.
+  Missing manual annotations are shown as unfilled.
+- M1 split hashes were not saved. M2 archive losses differ slightly from the displayed M2 notebook
+  run; this dashboard reads the supplied archives. Neither source has been changed.
+- CPU, GPU, library versions and batch sizes can change beam-search outputs. Local reproduction
+  results are documented in README.md; the historical metrics below remain unchanged.
+"""
+EXAMPLES = [
+    "What factors may a court consider when deciding whether to grant an extension of time?",
+    "What is the difference between an appeal and judicial review?",
+    "When can a court order a party to pay legal costs?",
+]
+
+
+def evidence_html(evidence):
+    """Escape all source/model text; only original HTTP(S) URLs become links."""
+    cards = []
+    for item in evidence:
+        escape = lambda value: html.escape(str(value), quote=True)
+        url = str(item.get("url", ""))
+        parsed = urlparse(url)
+        link = (f'<a href="{escape(url)}" target="_blank" rel="noopener noreferrer">{escape(url)}</a>'
+                if parsed.scheme in ("http", "https") and parsed.netloc else escape(url or "Not recorded"))
+        cards.append(f"""
+        <article class="passage">
+          <h3>Rank {escape(item['rank'])} · {escape(item['citation'])}</h3>
+          <p>BM25 score: {float(item['bm25_score']):.6f} · Passage: {escape(item['passage_id'])}</p>
+          <p class="source-link">Original source: {link}</p>
+          <p><strong>{int(item['used_tokens'])} / {int(item['full_tokens'])} source tokens supplied</strong>
+          · Truncated: {'Yes' if item['truncated'] else 'No'}</p>
+          <h4>Actual text supplied to the model</h4>
+          <div class="source-text">{escape(item['used_text'])}</div>
+          <details><summary>Full source text</summary>
+          <div class="source-text">{escape(item['full_source_text'])}</div></details>
+        </article>""")
+    return "\n".join(cards)
+
+
+def timing(answer):
+    return f"{answer.seconds:.2f} s · {answer.input_tokens} input tokens" + (f" · {answer.warning}" if answer.warning else "")
+
+
+def generate_answer(question, artifact_error=""):
+    if artifact_error:
+        return "", "", "", artifact_error
+    try:
+        question = validate_question(question)
+        answer = get_engine().answer(question)
+        return answer.text, timing(answer), evidence_html(answer.evidence), f"Generated on {get_engine().device}."
+    except (ValueError, ModelLoadingError) as error:
+        return "", "", "", f"Unable to generate: {error}"
+    except Exception:
+        logging.exception("Generation failed")
+        return "", "", "", "Generation failed. Check the terminal for details. Try a shorter question or restart with LEGAL_QA_DEVICE=cpu."
+
+
+def compare_models(question, artifact_error=""):
+    if artifact_error:
+        return ("",) * 7 + (artifact_error,)
+    try:
+        question = validate_question(question)
+        answers = get_engine().compare(question)
+        outputs = []
+        for answer in answers:
+            outputs.extend([answer.text, timing(answer)])
+        return (*outputs, evidence_html(answers[2].evidence), f"Generated on {get_engine().device}.")
+    except (ValueError, ModelLoadingError) as error:
+        return ("",) * 7 + (f"Unable to compare: {error}",)
+    except Exception:
+        logging.exception("Comparison failed")
+        return ("",) * 7 + ("Comparison failed. Check the terminal for details. Try a shorter question or restart with LEGAL_QA_DEVICE=cpu.",)
+
+
+def load_results():
+    """Historical data is used only by the results tab, never by live inference."""
+    return {
+        "histories": {name: pd.read_csv(path / "training_history.csv") for name, path in MODEL_DIRS.items()},
+        "checkpoints": {name: json.loads((path / "best_checkpoint.json").read_text()) for name, path in MODEL_DIRS.items()},
+        "metrics": pd.read_csv(DATA_DIR / "answer_metrics.csv"),
+        "retrieval": json.loads((DATA_DIR / "retrieval_metrics.json").read_text()),
+        "cases": pd.read_csv(DATA_DIR / "five_case_analysis.csv").fillna(""),
+        "predictions": pd.read_csv(DATA_DIR / "test_predictions.csv").fillna(""),
+    }
+
+
+def loss_plot(history, name, checkpoint):
+    with plt.rc_context({"font.size": 10, "axes.spines.top": False, "axes.spines.right": False}):
+        fig, ax = plt.subplots(figsize=(6, 3.3))
+        ax.plot(history.epoch, history.train_loss, "o-", label="Training", color="#17365d")
+        ax.plot(history.epoch, history.val_loss, "s-", label="Validation", color="#6b879e")
+        ax.axvline(checkpoint["best_epoch"], color="#94a3b8", linestyle="--", label="Best checkpoint")
+        ax.set(title=name, xlabel="Epoch", ylabel="Token-weighted cross-entropy loss", xticks=history.epoch)
+        ax.legend()
+        ax.grid(alpha=0.15)
+        fig.tight_layout()
+        plt.close(fig)
+        return fig
+
+
+def results_tab(artifact_error=""):
+    gr.Markdown("## Original experimental results\nSaved Kaggle evaluation on the same **147 held-out questions**. These are historical results, not scores for your question.")
+    try:
+        if artifact_error:
+            raise ValueError(artifact_error)
+        data = load_results()
+    except (OSError, ValueError, KeyError) as error:
+        gr.Textbox(value=f"Results unavailable: {error}. Run python scripts/prepare_artifacts.py.", label="Artifact status", interactive=False)
+        gr.Markdown(LIMITATIONS)
+        return
+    with gr.Row():
+        for name in ("M1", "M2"):
+            with gr.Column(min_width=300):
+                checkpoint = data["checkpoints"][name]
+                gr.Plot(value=loss_plot(data["histories"][name], name, checkpoint), label=f"{name} training history")
+                gr.Markdown(f"**{name} best checkpoint:** epoch {checkpoint['best_epoch']} · validation loss {checkpoint['best_val_loss']:.6f}")
+    gr.Markdown("### Answer quality\nPercentages, displayed to two decimal places. ROUGE-L is the notebook's normalized word-token LCS F1 variant.")
+    gr.Dataframe(value=data["metrics"].round(2).rename(columns={"system": "System", "exact_match": "Exact Match (%)", "token_f1": "Token F1 (%)", "rouge_l_f1": "ROUGE-L F1 (%)"}), interactive=False, label="Saved answer_metrics.csv")
+    gr.Markdown("### Retrieval evaluation\nHit rates and MRR are on a 0–1 scale. A gold-passage hit does not establish answer correctness or show that its useful text survived truncation.")
+    retrieval_labels = {"document_hit_at_3": "Document Hit@3", "gold_passage_hit_at_3": "Gold passage Hit@3", "gold_passage_mrr_at_3": "Gold passage MRR@3"}
+    gr.Dataframe(value=pd.DataFrame([(retrieval_labels[key], value) for key, value in data["retrieval"].items()], columns=["Diagnostic", "Saved value"]).round(6), interactive=False, label="Saved retrieval_metrics.json · display rounded to six decimals")
+    gr.Markdown("### Five selected test cases\nOriginal references and generated outputs from five_case_analysis.csv. These are saved examples, not live responses.")
+    for _, case in data["cases"].iterrows():
+        with gr.Accordion(f"Test {case['test_id']} · {case['selection']}", open=False):
+            gr.Textbox(value=case["question"], label="Question", interactive=False)
+            gr.Textbox(value=case["reference_answer"], label="Original reference answer", interactive=False, lines=3)
+            with gr.Row():
+                for name in ("M1", "M2", "M3"):
+                    gr.Textbox(value=case[f"{name}_prediction"], label=f"{name} · saved generated answer", interactive=False, lines=5)
+            gr.Textbox(value=case["manual_error_cause"] or "Unfilled in original artifact", label="Original manual error cause", interactive=False)
+            gr.Textbox(value=case["manual_analysis"] or "Unfilled in original artifact", label="Original manual analysis", interactive=False)
+            gr.Markdown(RETRIEVAL_NOTE)
+            gr.HTML(evidence_html(json.loads(case["retrieved_evidence"])))
+    with gr.Accordion("All 147 original reference and generated answers", open=False):
+        columns = ["test_id", "question", "reference_answer", "M1_prediction", "M2_prediction", "M3_prediction"]
+        gr.Dataframe(value=data["predictions"][columns], interactive=False, label="Saved test_predictions.csv")
+    gr.Markdown("### Experimental limitations\n" + LIMITATIONS)
+
+
+def build_app(artifact_error=""):
+    with gr.Blocks(title="Australian Legal QA", analytics_enabled=False) as demo:
+        gr.Markdown("# Australian Legal QA\nA comparative NLP study · T5 from scratch, fine-tuned T5, and retrieval-augmented generation")
+        gr.Markdown(DISCLAIMER, elem_id="disclaimer")
+        if artifact_error:
+            gr.Textbox(value=artifact_error, label="Artifact verification failed", interactive=False)
+        with gr.Tabs():
+            with gr.Tab("Legal Question Answering"):
+                gr.Markdown("## Ask a legal question\nM3 retrieves three legal passages and generates an answer with the fine-tuned M2 checkpoint.")
+                question = gr.Textbox(label="Legal question (English)", placeholder="Enter a question about Australian court decisions…", lines=3, max_length=10000)
+                with gr.Row():
+                    generate = gr.Button("Generate Answer", variant="primary", interactive=not artifact_error)
+                    clear = gr.Button("Clear")
+                gr.Examples(EXAMPLES, question, label="Example questions · click to fill, then generate")
+                status = gr.Textbox(label="Status", interactive=False, max_lines=4)
+                answer = gr.Textbox(label="M3 · generated answer", interactive=False, lines=5)
+                elapsed = gr.Textbox(label="Inference time", interactive=False)
+                gr.Markdown("First request loads both checkpoints once. Timing excludes loading and queue wait; M3 includes retrieval, input preparation and generation. CPU generation can take several seconds.")
+                gr.Markdown("### Retrieved legal passages\n" + RETRIEVAL_NOTE)
+                evidence = gr.HTML()
+                event = generate.click(partial(generate_answer, artifact_error=artifact_error), question, [answer, elapsed, evidence, status], api_name="answer", concurrency_id="models", concurrency_limit=1)
+                clear.click(lambda: ("",) * 5, None, [question, answer, elapsed, evidence, status], cancels=[event], queue=False, api_name=False)
+            with gr.Tab("Model Comparison"):
+                gr.Markdown("## Compare the three systems\nOne question, three independently generated answers using the original decoding settings.")
+                shared_question = gr.Textbox(label="Shared legal question (English)", lines=3, max_length=10000)
+                with gr.Row():
+                    compare = gr.Button("Compare All Models", variant="primary", interactive=not artifact_error)
+                    comparison_clear = gr.Button("Clear")
+                comparison_status = gr.Textbox(label="Status", interactive=False)
+                outputs = []
+                with gr.Row():
+                    for name, strategy in [
+                        ("M1", "T5-small trained from random initialization; question-only inference."),
+                        ("M2", "Pretrained T5-small fine-tuned on Australian legal QA; question-only inference."),
+                        ("M3", "BM25 retrieval + the same loaded M2 model; question and context inference."),
+                    ]:
+                        with gr.Column(min_width=260):
+                            gr.Markdown(f"### {name}\n{strategy}")
+                            outputs.extend([gr.Textbox(label=f"{name} · generated answer", interactive=False, lines=8), gr.Textbox(label=f"{name} inference time", interactive=False)])
+                gr.Markdown("Timing excludes model loading and queue wait. M3 includes retrieval. Both trained checkpoints used question-only and question-with-context examples during training.")
+                gr.Markdown("### M3 retrieved passages\n" + RETRIEVAL_NOTE)
+                comparison_evidence = gr.HTML()
+                comparison_event = compare.click(partial(compare_models, artifact_error=artifact_error), shared_question, outputs + [comparison_evidence, comparison_status], api_name="compare", concurrency_id="models", concurrency_limit=1)
+                comparison_clear.click(lambda: ("",) * 9, None, [shared_question] + outputs + [comparison_evidence, comparison_status], cancels=[comparison_event], queue=False, api_name=False)
+            with gr.Tab("Experimental Results"):
+                results_tab(artifact_error)
+        gr.Markdown("Local checkpoints · 1,696 passages / 1,690 documents · Top-k 3 · Input 512 tokens · Output up to 192 tokens · Beam size 4 · No sampling")
+    return demo.queue(default_concurrency_limit=1, max_size=8)
+
+
+CSS = """
+.gradio-container {width: 100% !important; min-width: 0 !important; max-width: min(1200px, 100vw) !important; margin: auto;}
+.gradio-container .main {width: 100%; min-width: 0;}
+.gradio-container .tabs {min-width: 0;}
+#disclaimer {background: #eef2f7; border-left: 4px solid #17365d; padding: 16px; border-radius: 8px;}
+.passage {border: 1px solid #dbe2ea; border-radius: 10px; padding: 18px; margin: 14px 0; color: #172b44; background: white;}
+.passage h3 {font-size: 17px; margin: 0 0 10px;}
+.passage h4 {font-size: 14px; margin: 12px 0 8px;}
+.passage p {font-size: 13px; margin: 6px 0;}
+.source-text {white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow-y: auto; background: #f5f7fa; padding: 12px; border-radius: 6px; line-height: 1.6;}
+.source-link {overflow-wrap: anywhere;}
+.passage details {margin-top: 12px;}
+.passage summary {cursor: pointer; font-weight: 600; padding: 8px 0;}
+"""
+
+
+def prepare_startup():
+    from scripts.prepare_artifacts import prepare_artifacts
+    try:
+        prepare_artifacts()
+        return ""
+    except (OSError, ValueError, zipfile.BadZipFile) as error:
+        logging.warning("Artifact preparation: %s", error)
+        return f"Artifact verification failed: {error}. Restore the supplied archives/extractions and restart. Live generation and historical results are disabled until verification succeeds."
+
+
+def build_theme():
+    theme = gr.themes.Base(primary_hue="blue", neutral_hue="slate", font=["Arial", "sans-serif"], font_mono=["Consolas", "monospace"]).set(
+        body_background_fill="#f8fafc", body_background_fill_dark="#f8fafc",
+        body_text_color="#172b44", body_text_color_dark="#172b44",
+        background_fill_primary="#ffffff", background_fill_primary_dark="#ffffff",
+        background_fill_secondary="#f1f5f9", background_fill_secondary_dark="#f1f5f9",
+        block_background_fill="#ffffff", block_background_fill_dark="#ffffff",
+        input_background_fill="#ffffff", input_background_fill_dark="#ffffff",
+        button_primary_background_fill="#17365d", button_primary_background_fill_dark="#17365d",
+        button_primary_text_color="#ffffff", button_primary_text_color_dark="#ffffff",
+    )
+    # Keep the academic light palette legible even when the OS prefers dark mode.
+    values = theme.to_dict()["theme"]
+    theme.set(**{key: values[key[:-5]] for key in values if key.endswith("_dark") and key[:-5] in values})
+    return theme
+
+
+if __name__ == "__main__":
+    artifact_error = prepare_startup()
+    build_app(artifact_error).launch(server_name="127.0.0.1", share=False, inbrowser=False, theme=build_theme(), css=CSS)

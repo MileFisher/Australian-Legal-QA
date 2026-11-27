@@ -1,0 +1,11 @@
+# Python 3.12. The Transformers version matches the saved checkpoints.
+transformers==5.20.2
+torch==2.12.0
+gradio==6.32.0
+numpy==1.26.4
+pandas==2.2.3
+matplotlib==3.10.8
+safetensors==0.8.0
+tokenizers==0.23.1
+sentencepiece==0.2.2
+pytest==9.0.2

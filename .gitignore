@@ -1,0 +1,62 @@
+# Python environments and build output
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Model checkpoints, datasets and local experiment exports
+/models/
+/data/
+/artifacts/
+/reports/
+*.zip
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Test and application caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+.coverage
+htmlcov/
+.gradio/
+.cache/
+*.log
+
+# Credentials and local configuration
+.env
+.env.*
+!.env.example
+.aws/
+*.pem
+*.key
+
+# Editor and assistant workspace files
+.vscode/
+.idea/
+.agents/
+.codex/
+.claude/
+.cursor/
+.continue/
+.aider*
+.scratch/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+
+# Operating system and temporary files
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.tmp
+*~

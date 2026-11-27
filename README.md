@@ -1,0 +1,142 @@
+# Australian Legal QA
+
+An NLP final project comparing three question-answering systems on Australian legal data. The Gradio application runs saved checkpoints locally and displays the original Kaggle experiment results.
+
+| System | Training strategy | Live input |
+| --- | --- | --- |
+| M1 | T5-small architecture trained from random initialization | `question: [question]` |
+| M2 | Pretrained T5-small fine-tuned on Australian legal QA | `question: [question]` |
+| M3 | BM25 retrieval and the same loaded M2 checkpoint; no additional training | `question: [question] context: [passages]` |
+
+**Academic research only. The generated answers are unreliable and are not legal advice. Retrieved passages are search results, not verified supporting citations.**
+
+## Run locally
+
+Use Python 3.12. Model weights, datasets and generated reports are excluded from Git. Before running the application, place the original Kaggle exports in `artifacts/m1.zip`, `artifacts/m2.zip` and `artifacts/m3.zip`.
+
+M1 and M2 must contain their saved checkpoints and tokenizers in `best_model/`, together with training histories and configuration files. M3 must contain the corpus, evaluation files and configuration exported by notebook 04. Installing dependencies requires internet access; inference uses local files only.
+
+Windows PowerShell:
+
+```powershell
+git clone https://github.com/MileFisher/Australian-Legal-QA.git
+cd Australian-Legal-QA
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe scripts/prepare_artifacts.py
+.\.venv\Scripts\python.exe app.py
+```
+
+Alternatively, activate the environment with `.\.venv\Scripts\Activate.ps1`, then run `python app.py`. Activation is optional; using the interpreter's full path avoids PowerShell execution-policy issues. On macOS/Linux use `python3 -m venv .venv`, then the interpreter at `.venv/bin/python` for the same commands.
+
+Open the local address printed in the terminal, normally **http://127.0.0.1:7860**. The app binds to loopback and does not create a public share link. Stop it with Ctrl+C.
+
+`python app.py` also prepares/verifies the artifacts automatically. Extraction rejects traversal paths and symlinks, stages new files in temporary directories, and never overwrites an existing extraction. Existing files must match their ZIP size and CRC. Original ZIPs and notebooks are never written. Restoring a changed extraction requires moving the affected `models/m1`, `models/m2` or `data/m3` folder aside and rerunning preparation with the original ZIP. A failed verification opens a disabled UI with the error instead of presenting unverified experiments.
+
+Both checkpoints load once on the first valid request and are reused. M3 uses the **same Python model instance as M2**. CUDA is selected when `torch.cuda.is_available()` is true; otherwise CPU is used. A CUDA-capable PyTorch installation is required to use a GPU. The installed CPU wheel still runs the complete application.
+
+To force CPU or adjust CPU threads:
+
+```powershell
+$env:LEGAL_QA_DEVICE = "cpu"
+$env:LEGAL_QA_THREADS = "4"
+.\.venv\Scripts\python.exe app.py
+```
+
+Four CPU threads are the default. Models use their original FP32 weights, evaluation mode and `torch.inference_mode()`. Requests share one generation lock and Gradio queue. Timings exclude initial loading and queue wait, and include tokenization and generation; M3 also includes retrieval. CUDA timing synchronizes the device. Timing values are observations, not benchmark comparisons with Kaggle.
+
+## Interface
+
+- **Legal Question Answering:** English question, examples, M3 answer, inference time and three retrieved passage cards. Each card shows rank, citation, score, original source URL, full source text, the actual decoded token excerpt supplied to the model, token counts and truncation status.
+- **Model Comparison:** one shared question produces real M1, M2 and M3 answers, separate times, training descriptions and M3 passages.
+- **Experimental Results:** original training/validation loss curves, selected checkpoints, answer metrics, retrieval diagnostics, five selected cases with references and saved answers, all 147 original predictions and limitations. This tab reads files; it never substitutes saved predictions into live callbacks.
+
+Empty questions produce a clear message and clear previous output. Questions that cannot leave a token for each retrieved passage are rejected with a request to shorten them. A 10,000-character guard prevents excessively large input. Direct question-only inference follows the notebook's 512-token truncation and reports it; all-model comparison rejects an overlong RAG question before running any model. There are no reference-based scores for new questions.
+
+## Reproduction details
+
+The retrieval and input builder are ports of notebook 04, cells 6 and 8:
+
+- Corpus: **1,696 passages, 1,690 unique documents**, loaded in the original CSV order. The app indexes **only `citation + ' ' + source_text`**.
+- Tokenization: Unicode `\w+` terms after lowercasing; repeated query words count once, as in the notebook's `set(terms(query))`.
+- BM25: `k1=1.5`, `b=0.75`, positive logarithmic IDF; NumPy stable descending sort preserves corpus-order ties. No third-party BM25 implementation is substituted.
+- Retrieve top **3**. Reserve prefix, ` | ` separator and EOS tokens from the **512-token** input budget, then allocate source-token prefixes round-robin, redistributing unused space from short passages.
+- Construct model input directly from those token IDs. The displayed excerpts are decoded from the actual selected IDs; they are not retokenized or silently substituted.
+- Generate at most **192** new tokens, **4** beams, `early_stopping=True`, `do_sample=False`. M1 and M2 tokenizers are loaded locally and checked for identical tokenizer JSON, matching notebook 04.
+- Hugging Face loading uses local directories and `local_files_only=True`; offline/telemetry flags are set. There is no training code, downloaded replacement model, or prediction cache.
+
+The notebook's set iteration can cause insignificant floating-point score differences between Python processes. Tests compare scores with a numerical tolerance while requiring identical ranks and token allocations.
+
+## Original results and provenance
+
+Values below come directly from `m3.zip/answer_metrics.csv`; all are percentages on the 147-question test set:
+
+| System | Exact Match | Token F1 | ROUGE-L F1 |
+| --- | ---: | ---: | ---: |
+| M1 | 0.0000 | 14.1629 | 12.6580 |
+| M2 | 0.0000 | 47.1986 | 44.2204 |
+| M3 | 0.6803 | 55.8504 | 50.5328 |
+
+Saved retrieval diagnostics (0–1): document Hit@3 **1.0**, exact gold-passage Hit@3 **1.0**, gold-passage MRR@3 **0.9931972789**. These results are on QA-derived legal excerpts, not a full independent judgment collection.
+
+Both saved best checkpoints are **epoch 5**. Archive validation losses are **5.222584131829608 (M1)** and **1.5489894437663971 (M2)**.
+
+**Source discrepancy:** notebook 03's displayed final M2 losses are approximately training **1.5730**, validation **1.5486**. The supplied M2 archive records training **1.5710974331249827**, validation **1.5489894437663971**. The dashboard uses the archive alongside its checkpoint and labels this discrepancy; no notebook or original result was corrected. The archive's recorded training environment is Transformers **5.20.2**, PyTorch **2.11.0+cu130**, Tesla T4. Local runtime versions and any live-output differences are recorded separately.
+
+The five-case artifact is a deliberately selected analysis template. Any blank `manual_error_cause` or `manual_analysis` is displayed as unfilled; the app does not invent an analysis. The “gold passage missing” category may be labeled as a fallback because the saved retrieval hit rate is 100%.
+
+## Verification
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe scripts/validate_live.py --device cpu
+```
+
+The tests load the actual checkpoints on CPU, verify shared M2 reuse, compare all **147** saved retrieval rankings and all **441** passage allocations, and compare selected prompts directly with extracted function definitions from notebook 04. They also check tie behavior, repeated terms, token-budget redistribution, input errors, model-loading failures, concurrent first loads, archive safety, escaped evidence HTML and UI structure. Generation-routing tests use test doubles to inspect the exact model arguments; `validate_live.py` separately performs actual generation.
+
+The live validator runs all three systems on test IDs **0, 1, 2** plus two custom questions. It writes original/live prediction comparisons to `reports/live_validation.json`. Generated reports are excluded from Git. This checks output reproducibility without recalculating the original evaluation. Use `--test-ids 3 4 5` or `--output PATH` for another sample.
+
+Local verification used Python **3.12.0**, PyTorch **2.12.0+cpu**, Transformers **5.20.2** and tokenizers **0.23.1**.
+
+- **30 automated tests passed.** Both real checkpoints load on CPU with 60,506,624 parameters each, and M3 reuses M2.
+- **147/147 retrieval rankings and 441/441 passage excerpts, token counts and truncation flags match** the original logs. Selected complete prompt token IDs also match notebook 04's function.
+- Actual single-question generation matched **4/9 saved outputs** for test IDs 0–2:
+
+| Test ID | M1 exact match to saved output | M2 | M3 |
+| --- | --- | --- | --- |
+| 0 | Yes | No | No |
+| 1 | Yes | Yes | No |
+| 2 | No | Yes | No |
+
+These compare generated strings with saved predictions, not with reference answers. Both custom questions generated outputs from all three systems; empty and overlong questions were rejected.
+
+Some differences are wording changes; others include repetitive M1 output or a different M3 answer. Live outputs are displayed as generated.
+
+A diagnostic using the original batch size of eight on test IDs 0–7 matched **11/24 outputs**: M1 **2/8**, M2 **5/8**, M3 **4/8**. Matching the batch size therefore does not resolve all discrepancies. CPU versus Tesla T4 kernels, PyTorch version and numerical differences are possible contributors, but the cause is **not established**. M3's export does not record a generator-weight hash, so the exact checkpoint identity across exported runs cannot independently be proven. Original metrics remain unchanged; this app does not claim bit-for-bit generation reproduction. To repeat the diagnostic:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/validate_live.py --device cpu --notebook-batch-check --output reports/batch_validation.json
+```
+
+The interface was checked on desktop and mobile layouts. CUDA execution has not been tested locally.
+
+## Files
+
+```text
+app.py                        Gradio tabs, read-only experiment views, passage display
+inference.py                  One local engine, two checkpoints, actual generation
+retrieval.py                  Original BM25 and round-robin token allocation
+config.py                     Fixed paths and experimental constants
+scripts/prepare_artifacts.py  Safe, repeatable extraction and verification
+scripts/validate_live.py      Separate real-inference reproduction report
+tests/                        Retrieval, inference, extraction and UI checks
+models/m1/                    Extracted M1 checkpoint and training files (ignored)
+models/m2/                    Extracted M2 checkpoint and training files (ignored)
+data/m3/                      Extracted corpus and historical results (ignored)
+artifacts/                    Original ZIPs (untouched, ignored)
+notebooks/                    Original notebooks (untouched)
+```
+
+## Limitations
+
+The corpus covers NSW and Commonwealth court decisions and consists of annotated excerpts rather than full judgments. It contains source passages associated with held-out questions; no test questions or answers are indexed. Retrieval performance can therefore be optimistic. Truncation can remove the relevant answer even when retrieval succeeds. The small training set and models can produce repetition, incorrect conclusions and invented statements. Normalized Exact Match, Token F1 and the notebook's word-token ROUGE-L F1 variant measure lexical overlap, not legal correctness. M1 has no saved split hashes, and five selected cases cannot establish general performance. CPU/GPU kernels, batch size and library versions can affect beam-search output. GPU execution requires separate verification on a CUDA machine.
