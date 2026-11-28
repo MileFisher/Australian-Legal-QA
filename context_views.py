@@ -7,7 +7,7 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 from config import DATA_DIR, ROOT
-from evaluation import EXPERIMENT_DIR, METRICS, load_report
+from evaluation import EXPERIMENT_DIR, METRICS, load_report, select_configurations
 
 
 def comparison_plot(frame, title, ylabel):
@@ -30,18 +30,43 @@ def load_view_report(directory, stage):
     return report, records
 
 
+def verify_test_selection(validation, test):
+    if validation is None:
+        raise ValueError("Test results require a complete matching validation report.")
+    selected, _ = select_configurations(validation)
+    expected = {name: validation["configurations"][name] for name in selected}
+    if (test["status"] != "complete" or test["configurations"] != expected
+            or test["provenance"] != validation["provenance"]):
+        raise ValueError("Test provenance or configurations differ from the displayed validation selection.")
+
+
 def context_results():
     gr.Markdown("## M3 Context Strategy Comparison\nThe controlled study uses the original corpus and the same M2 checkpoint. "
                 "Validation chooses configurations; test results are reported separately. These metrics do not score live questions.")
+    validation_report = None
     for stage in ("validation", "test"):
         directory = EXPERIMENT_DIR / stage
         try:
             report, _ = load_view_report(directory, stage)
+            if stage == "test":
+                verify_test_selection(validation_report, report)
         except ValueError as error:
             gr.Markdown(f"**{stage.title()}: Not evaluated.** No complete, verified report is available.")
             if (directory / "results.json").exists():
                 gr.Textbox(value=str(error), label="Experiment artifact error", interactive=False)
             continue
+        if stage == "validation":
+            validation_report = report
+        if stage == "validation" and report["status"] == "complete":
+            try:
+                selected, recommendation = select_configurations(report)
+            except ValueError:
+                gr.Markdown("Validation recommendation unavailable: this report does not match the full predeclared grid.")
+            else:
+                best = next(row for row in report["summaries"] if row["config_id"] == recommendation)
+                gr.Markdown(f"**Validation-selected recommendation: {recommendation}** "
+                            f"(Token F1 {best['token_f1']:.2f}%). Selected configurations: {', '.join(selected)}. "
+                            "This choice uses validation scores only; individual answers can still regress.")
         with gr.Accordion(f"{stage.title()} · {report['question_count']} questions · {report['status']}", open=stage == "test"):
             if report["status"] != "complete":
                 gr.Markdown("**Smoke test only. This report cannot establish a best strategy.**")

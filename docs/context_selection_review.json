@@ -1,0 +1,13 @@
+{
+  "predictions_sha256": "b39302ad45c9758b4df4fb65c2fd85bc20de0fe6c7b94697c7b250b32d71c87b",
+  "reviewed_case_ids": [
+    12,
+    14,
+    54,
+    74,
+    84,
+    125,
+    143
+  ],
+  "narrative": "docs/context_selection_qualitative.md"
+}

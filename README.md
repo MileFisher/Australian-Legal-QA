@@ -1,6 +1,6 @@
 # Australian Legal QA
 
-An NLP final project comparing three question-answering systems on Australian legal data. The Gradio application runs saved checkpoints locally and displays the original Kaggle experiment results.
+An NLP final project comparing three question-answering systems on Australian legal data. The Gradio application runs saved checkpoints locally and displays the original Kaggle results alongside a controlled context-selection study.
 
 | System | Training strategy | Live input |
 | --- | --- | --- |
@@ -47,7 +47,7 @@ Four CPU threads are the default. Models use their original FP32 weights, evalua
 
 ## Interface
 
-- **Legal Question Answering:** English question, examples, M3 answer, inference time and three retrieved passage cards. Each card shows rank, citation, score, original source URL, full source text, the actual decoded token excerpt supplied to the model, token counts and truncation status.
+- **Legal Question Answering:** English question, examples, M3 answer, inference time and retrieved passage cards for the selected configuration. Each card shows rank, citation, score, original source URL, full source text, the actual decoded token excerpt supplied to the model, token counts and truncation status.
 - **Model Comparison:** one shared question produces real M1, M2 and M3 answers, separate times, training descriptions and M3 passages.
 - **Experimental Results:** original training/validation loss curves, selected checkpoints, answer metrics, retrieval diagnostics, five selected cases with references and saved answers, all 147 original predictions and limitations. This tab reads files; it never substitutes saved predictions into live callbacks.
 
@@ -105,6 +105,18 @@ The main experiment fixes the original corpus, M2 checkpoint, tokenizer, BM25 pa
 
 The audit is in [docs/context_selection_audit.md](docs/context_selection_audit.md). It independently confirms that 137 of 147 original gold passages were truncated, despite a 100% gold-passage Hit@3. This motivates context experiments without establishing that any alternative will improve answer quality.
 
+The completed CPU study ran **1,460 validation predictions** and **735 test predictions**. Validation selected **M3-B (Top-1)**. On all 147 test questions, it achieved **66.2381% Token F1**, compared with **55.2961%** for the baseline reproduced in the same environment: **+10.9420 percentage points**, with a paired 95% bootstrap interval of **7.8844–14.0919**. It improved 89 questions, worsened 36 and left 22 unchanged. Historical Kaggle M3 remains separately reported at 55.8504%.
+
+| Test configuration | Exact Match (%) | Token F1 (%) | ROUGE-L F1 (%) |
+| --- | ---: | ---: | ---: |
+| Reproduced M3-A | 0.6803 | 55.2961 | 49.7189 |
+| M3-B, Top-1 | 1.3605 | 66.2381 | 61.7437 |
+| M3-C, depth 2 | 1.3605 | 64.4321 | 59.8886 |
+| M3-D, 80/15/5 | 1.3605 | 64.2736 | 59.8837 |
+| M3-E, 200/30 | 0.6803 | 61.1869 | 56.5085 |
+
+Top-1 is the recommended experimental setting for the original corpus; M3-A remains available for baseline reproduction. See the [full results and charts](docs/context_selection_results.md) and [seven-case error analysis](docs/context_selection_qualitative.md). The review includes all five requested cases plus chunk recovery and regression examples. In case 84, Top-1 reverses a negative statement despite complete correct evidence, so aggregate gains do not establish answer correctness. These results do not evaluate the expanded corpus.
+
 Recover the exact original splits from the EDA export, whose default location is beside the repository:
 
 ```powershell
@@ -130,11 +142,13 @@ Outputs are written under `experiments/m3_context_selection/`, separately from t
 - `selection.json`: validation-selected configurations, recommendation and validation-report fingerprint.
 - `test/qualitative_cases.json`: IDs 54, 74, 84, 125 and 143, with references, historical M2/M3 predictions, new predictions, exact input IDs, source spans and allocations.
 
+After a full run, `python scripts/summarize_context_results.py` renders `comparison.md` and `test/qualitative_details.md` from the verified measurements. The latter contains complete inputs and outputs for the five requested cases and two additional examples: chunk recovery (ID 12) and regression despite sufficient context (ID 14). Use `--case-ids` to inspect other evaluated questions. Causal explanations still require inspection of that evidence.
+
 Answer metrics use notebook 04's original normalization, token F1 and word-token LCS ROUGE-L implementations. All percentages and paired changes are calculated from actual generated predictions. Hit@1/3 and MRR@3 describe the fixed top-three BM25 diagnostic pool; configured retrieval depth and supplied-gold metrics are reported separately. Gold truncation is conditional on supplying a gold passage; omitted passages are counted separately. Non-gold and lower-ranked passages are not automatically irrelevant. Paired bootstrap intervals use 2,000 resamples with seed 42.
 
 Latency is measured for the instrumented pipeline at batch size one, with a common warm-up and deterministic rotation of configuration order. It excludes loading, queueing, scoring and report writing. Context construction includes source-offset bookkeeping; M3-A additionally calls the unchanged compatibility builder, so this is not a benchmark of an optimized standalone allocator. Generation includes padding, device transfer and decoding. GPU timing synchronizes the device; peak allocated memory includes loaded models and is `null` on CPU. Longer 768/1,024-token inputs are not evaluated or enabled.
 
-For GPU execution, use `--device cuda` with a CUDA-enabled PyTorch installation, or run [notebook 05](notebooks/05-m3-context-selection-ablation.ipynb) on Kaggle. The notebook preserves Kaggle's CUDA PyTorch, invokes the same scripts and exports the complete experiment directory. It includes no training or external LLM calls. CPU generation is supported, but the full grid can take substantial time. A restarted Gradio app loads only verified reports; missing or invalid reports are labelled **Not evaluated**. A qualitative narrative is shown only when it matches the exact prediction-file fingerprint.
+For GPU execution, use `--device cuda` with a CUDA-enabled PyTorch installation, or run [notebook 05](notebooks/05-m3-context-selection-ablation.ipynb) on Kaggle. The notebook preserves Kaggle's CUDA PyTorch, invokes the same scripts and exports the complete experiment directory. It includes no training or external LLM calls. CPU generation is supported, but the full grid can take substantial time. A restarted Gradio app loads only verified reports; missing or invalid reports are labelled **Not evaluated**. Validation and test must have matching provenance and selected configurations, including when importing a Kaggle run. A qualitative narrative is shown only when it matches the exact prediction-file fingerprint.
 
 ## Reproduction details
 
@@ -166,7 +180,7 @@ Both saved best checkpoints are **epoch 5**. Archive validation losses are **5.2
 
 **Source discrepancy:** notebook 03's displayed final M2 losses are approximately training **1.5730**, validation **1.5486**. The supplied M2 archive records training **1.5710974331249827**, validation **1.5489894437663971**. The dashboard uses the archive alongside its checkpoint and labels this discrepancy; no notebook or original result was corrected. The archive's recorded training environment is Transformers **5.20.2**, PyTorch **2.11.0+cu130**, Tesla T4. Local runtime versions and any live-output differences are recorded separately.
 
-The five-case artifact is a deliberately selected analysis template. Any blank `manual_error_cause` or `manual_analysis` is displayed as unfilled; the app does not invent an analysis. The “gold passage missing” category may be labeled as a fallback because the saved retrieval hit rate is 100%.
+The original five-case artifact is a deliberately selected analysis template. Any blank `manual_error_cause` or `manual_analysis` is displayed as unfilled; the app does not invent an analysis. The “gold passage missing” category may be labeled as a fallback because the saved retrieval hit rate is 100%. The completed context-selection review is a separate artifact displayed in the new study section.
 
 ## Verification
 
@@ -181,7 +195,7 @@ The live validator runs all three systems on test IDs **0, 1, 2** plus two custo
 
 Local verification used Python **3.12.0**, PyTorch **2.12.0+cpu**, Transformers **5.20.2** and tokenizers **0.23.1**.
 
-- **81 automated tests passed**, preserving all 37 previous tests. New checks cover A–E strategies, all original prompt IDs, displayed evidence, metric parity, validation-only selection, interrupted-run recovery, report integrity and UI routing. Both real checkpoints load on CPU with 60,506,624 parameters each, and all M3 strategies reuse M2.
+- **82 automated tests passed**, preserving all 37 previous tests. New checks cover A–E strategies, all original prompt IDs, displayed evidence, metric parity, validation-only selection, interrupted-run recovery, report integrity, mismatched validation/test runs and UI routing. Both real checkpoints load on CPU with 60,506,624 parameters each, and all M3 strategies reuse M2.
 - **147/147 retrieval rankings and 441/441 passage excerpts, token counts and truncation flags match** the original logs. All 147 complete M3-A prompt token sequences also match notebook 04's function.
 - Actual single-question generation matched **4/9 saved outputs** for test IDs 0–2:
 
@@ -201,7 +215,7 @@ A diagnostic using the original batch size of eight on test IDs 0–7 matched **
 .\.venv\Scripts\python.exe scripts/validate_live.py --device cpu --notebook-batch-check --output reports/batch_validation.json
 ```
 
-The interface was checked on desktop and mobile layouts. CUDA execution has not been tested locally.
+The final interface passed **nine live browser checks**: actual Top-1 and chunk generation, zero-score warnings, separate context comparison, baseline agreement with the original three-model comparison, completed metrics and qualitative analysis, and populated layouts at widths of 360, 390, 768 and 1,440 pixels. No browser errors were recorded. CUDA execution has not been tested locally.
 
 ## Files
 
@@ -220,6 +234,7 @@ scripts/prepare_expanded_corpus.py  Explicit source download and offline corpus 
 scripts/evaluate_coverage.py  Separate corpus coverage and retrieval diagnostics
 scripts/prepare_context_data.py  Verified recovery of the original dataset splits
 scripts/evaluate_context_strategies.py  Validation selection and controlled test evaluation
+scripts/summarize_context_results.py  Verified tables and readable case evidence
 evaluation/                   Development probes without reference answers
 docs/CORPUS_SOURCES.md         Source selection, versions and attribution
 tests/                        Retrieval, inference, extraction and UI checks

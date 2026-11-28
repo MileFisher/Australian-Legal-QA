@@ -50,3 +50,31 @@ def test_result_view_rejects_invalid_presentation_metadata(monkeypatch):
         context_views.load_view_report("unused", "test")
     with pytest.raises(ValueError, match="split"):
         context_views.load_view_report("unused", "validation")
+
+
+def test_result_view_requires_matching_validation_selection():
+    import copy
+    from context_views import verify_test_selection
+    from evaluation import select_configurations
+    from tests.test_context_evaluation import validation_report
+
+    validation = validation_report()
+    validation["provenance"] = {"device": "cpu", "checkpoint_sha256": "original"}
+    selected, _ = select_configurations(validation)
+    test = dict(status="complete", provenance=copy.deepcopy(validation["provenance"]),
+                configurations={name: config.to_dict() for name, config in selected.items()})
+    verify_test_selection(validation, test)
+    with pytest.raises(ValueError, match="matching validation"):
+        verify_test_selection(None, test)
+    imported = copy.deepcopy(test)
+    imported["provenance"]["device"] = "cuda"
+    with pytest.raises(ValueError, match="provenance or configurations"):
+        verify_test_selection(validation, imported)
+    imported = copy.deepcopy(test)
+    imported["configurations"]["M3-C"]["top_k"] = 2
+    with pytest.raises(ValueError, match="provenance or configurations"):
+        verify_test_selection(validation, imported)
+    imported = copy.deepcopy(test)
+    del imported["configurations"]["M3-B"]
+    with pytest.raises(ValueError, match="provenance or configurations"):
+        verify_test_selection(validation, imported)
