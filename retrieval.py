@@ -10,7 +10,7 @@ import pandas as pd
 
 from config import (
     BM25_B, BM25_K1, DATA_DIR, EXPECTED_DOCUMENTS, EXPECTED_PASSAGES,
-    MAX_INPUT_LENGTH, TOP_K,
+    MAX_INPUT_LENGTH, TOP_K, EXPANDED_DIR,
 )
 
 
@@ -52,9 +52,11 @@ class LegalRetriever:
         columns = ["passage_id", "document_id", "citation", "jurisdiction",
                    "document_type", "url", "source_text"]
         self.corpus = pd.read_csv(corpus_path, usecols=columns).fillna("").reset_index(drop=True)
-        if (len(self.corpus) != EXPECTED_PASSAGES
-                or self.corpus.document_id.nunique() != EXPECTED_DOCUMENTS):
-            raise ValueError("Expected 1,696 passages and 1,690 unique documents.")
+        self._build_index(EXPECTED_PASSAGES, EXPECTED_DOCUMENTS)
+
+    def _build_index(self, passages, documents):
+        if len(self.corpus) != passages or self.corpus.document_id.nunique() != documents:
+            raise ValueError(f"Expected {passages:,} passages and {documents:,} unique documents.")
         if not self.corpus.passage_id.is_unique or not self.corpus.source_text.str.strip().ne("").all():
             raise ValueError("Corpus contains duplicate passage IDs or empty passages.")
         # Do not sort, deduplicate, or index questions, answers, IDs or URLs.
@@ -62,6 +64,14 @@ class LegalRetriever:
 
     def retrieve(self, question):
         return [(self.corpus.iloc[i], score) for i, score in self.index.search(question)]
+
+
+class ExpandedRetriever(LegalRetriever):
+    def __init__(self, directory=EXPANDED_DIR):
+        from corpus import verify_expanded
+        self.manifest = verify_expanded(directory)
+        self.corpus = pd.read_csv(Path(directory) / "indexed_corpus.csv").fillna("").reset_index(drop=True)
+        self._build_index(self.manifest["passages"], self.manifest["documents"])
 
 
 def build_rag_input(question, hits, tokenizer):
@@ -99,5 +109,8 @@ def build_rag_input(question, hits, tokenizer):
             "used_tokens": len(used_ids), "full_tokens": len(chunk),
             "truncated": len(used_ids) < len(chunk),
         })
+        for key in ("origin", "source_version", "document_date", "source_name", "location"):
+            if key in row:
+                evidence[-1][key] = row[key]
     ids.append(tokenizer.eos_token_id)
     return ids, evidence

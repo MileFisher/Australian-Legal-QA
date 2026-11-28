@@ -13,7 +13,7 @@ import torch
 from transformers import AutoTokenizer, T5ForConditionalGeneration
 
 from config import GENERATION_KWARGS, MAX_INPUT_LENGTH, MAX_QUESTION_CHARACTERS, MODEL_DIRS
-from retrieval import LegalRetriever, build_rag_input
+from retrieval import LegalRetriever, ExpandedRetriever, build_rag_input
 
 
 class ModelLoadingError(RuntimeError):
@@ -37,6 +37,7 @@ class Answer:
     input_tokens: int
     evidence: list = field(default_factory=list)
     warning: str = ""
+    corpus: str = "original"
 
 
 class LegalQA:
@@ -66,6 +67,7 @@ class LegalQA:
                 raise ValueError("M1 and M2 tokenizers differ from the verified experiment.")
             self.tokenizer = self.tokenizers["M2"]
             self.retriever = LegalRetriever(**({"corpus_path": corpus_path} if corpus_path else {}))
+            self._retrievers = {"original": self.retriever}
         except (OSError, ValueError, RuntimeError, KeyError) as error:
             raise ModelLoadingError(
                 f"Could not load local artifacts: {error}. "
@@ -77,9 +79,17 @@ class LegalQA:
     def m3_model(self):
         return self.models["M2"]
 
-    def _prepare(self, question, system):
+    def get_retriever(self, corpus):
+        # Called within the engine's request lock; switching never reloads models.
+        if corpus not in ("original", "expanded"):
+            raise ValueError(f"Unknown corpus: {corpus}")
+        if corpus not in self._retrievers:
+            self._retrievers[corpus] = ExpandedRetriever()
+        return self._retrievers[corpus]
+
+    def _prepare(self, question, system, corpus="original"):
         if system == "M3":
-            ids, evidence = build_rag_input(question, self.retriever.retrieve(question), self.tokenizer)
+            ids, evidence = build_rag_input(question, self.get_retriever(corpus).retrieve(question), self.tokenizer)
             return ids, evidence, ""
         if system not in ("M1", "M2"):
             raise ValueError(f"Unknown system: {system}")
@@ -89,11 +99,11 @@ class LegalQA:
         warning = "Question-only input was truncated to 512 tokens." if len(full_ids) > MAX_INPUT_LENGTH else ""
         return ids, [], warning
 
-    def _answer(self, question, system):
+    def _answer(self, question, system, corpus="original"):
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         start = time.perf_counter()
-        ids, evidence, warning = self._prepare(question, system)
+        ids, evidence, warning = self._prepare(question, system, corpus)
         inputs = self.tokenizer.pad(
             [{"input_ids": ids, "attention_mask": [1] * len(ids)}],
             padding=True, return_tensors="pt",
@@ -104,19 +114,20 @@ class LegalQA:
         text = self.tokenizer.decode(output[0], skip_special_tokens=True)
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
-        return Answer(system, text, time.perf_counter() - start, len(ids), evidence, warning)
+        return Answer(system, text, time.perf_counter() - start, len(ids), evidence, warning, corpus)
 
-    def answer(self, question, system="M3"):
+    def answer(self, question, system="M3", corpus="original"):
         question = validate_question(question)
         with self._lock:
-            return self._answer(question, system)
+            self.get_retriever(corpus)
+            return self._answer(question, system, corpus)
 
-    def compare(self, question):
+    def compare(self, question, corpus="original"):
         question = validate_question(question)
         with self._lock:
             # Reject an overlong RAG question before spending time on any model.
-            self._prepare(question, "M3")
-            return [self._answer(question, system) for system in ("M1", "M2", "M3")]
+            self._prepare(question, "M3", corpus)
+            return [self._answer(question, system, corpus) for system in ("M1", "M2", "M3")]
 
 
 _engine = None

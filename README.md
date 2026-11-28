@@ -53,6 +53,42 @@ Four CPU threads are the default. Models use their original FP32 weights, evalua
 
 Empty questions produce a clear message and clear previous output. Questions that cannot leave a token for each retrieved passage are rejected with a request to shorten them. A 10,000-character guard prevents excessively large input. Direct question-only inference follows the notebook's 512-token truncation and reports it; all-model comparison rejects an overlong RAG question before running any model. There are no reference-based scores for new questions.
 
+## Expanded retrieval corpus
+
+Choose **Expanded coverage (pilot)** in the corpus selector to search the additional sources. **Original experiment** remains the default, and the Experimental Results tab always shows the original evaluation. Switching clears previous answers and evidence. Both modes use the same loaded M2 checkpoint and the same BM25 and generation settings; no retraining is needed.
+
+The local snapshot prepared on **28 November 2026** contains **11,304 passages / 1,737 documents**, including all 1,696 original passages unchanged and 47 added source documents:
+
+| Added sources | Documents |
+| --- | ---: |
+| NSW primary legislation from Open Australian Legal Corpus | 25 |
+| Full NSW decisions from that corpus | 10 |
+| Full Commonwealth decisions from that corpus | 10 |
+| Fair Work Act 2009 and Privacy Act 1988, from the Federal Register | 2 |
+
+The dataset viewer provides a **partial export**. The first documents in that export are a bounded pilot selection, not a representative or complete collection. The two Federal Acts are fetched separately, including every DOCX volume of the selected compilation. Other jurisdictions, many topics, and later legal changes remain coverage gaps. Source details and attribution are in [docs/CORPUS_SOURCES.md](docs/CORPUS_SOURCES.md).
+
+After preparing the original artifacts, download and build the optional corpus once:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/prepare_expanded_corpus.py --download
+.\.venv\Scripts\python.exe scripts/evaluate_coverage.py
+```
+
+The downloader saves raw source responses, original DOCX files, extracted documents, terms and SHA-256 checksums under `data/expanded_sources/`. The builder writes `data/expanded/indexed_corpus.csv` and its manifest. Both directories and generated reports are excluded from Git. Downloading is explicit; inference never contacts these sources. The pinned dataset revision must match the viewer response or preparation stops. The Federal compilation IDs and dates are recorded when fetched.
+
+Added text is split into verbatim spans of at most **150 M2 tokenizer tokens**, with a nominal **20-token overlap** and a preference for paragraph boundaries. Duplicate text within a document is skipped. Word table-of-contents entries are excluded from Federal legislation extraction to avoid retrieving page numbers as provisions. Source URLs, document dates, versions and extraction locations accompany each passage. Extraction paragraph numbers are not official legal paragraph or section numbers. Original excerpts retain their original size and order.
+
+Existing snapshots are never overwritten. An offline rebuild from the saved sources can target a new directory:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/prepare_expanded_corpus.py --output data/expanded_rebuilt
+```
+
+For a fresh download, use new `--sources` and `--output` directories. Inspect the resulting manifest, stop the app, move the existing `data/expanded` aside, and place the selected build at `data/expanded`; then restart. A loaded index is cached for the lifetime of the app. Corpus, baseline and tokenizer hashes are checked before expanded retrieval is enabled.
+
+The six development probes in `evaluation/coverage_questions.json` cover employment, privacy, tenancy and consumer law. In this snapshot, the original corpus contains **0 of the 4 distinct target Acts**; the expanded corpus contains **2 of 4**. The target Act appears in the top three passages for **4 of 6 questions** in expanded mode, compared with **0 of 6** in original mode. These are document-presence diagnostics, not answer accuracy or verified passage relevance. For example, the correction question retrieves credit-reporting provisions rather than the requested general privacy principle. Tenancy and consumer legislation remain absent. The report preserves supplied excerpts for review and does not recalculate historical metrics.
+
 ## Reproduction details
 
 The retrieval and input builder are ports of notebook 04, cells 6 and 8:
@@ -98,7 +134,7 @@ The live validator runs all three systems on test IDs **0, 1, 2** plus two custo
 
 Local verification used Python **3.12.0**, PyTorch **2.12.0+cpu**, Transformers **5.20.2** and tokenizers **0.23.1**.
 
-- **30 automated tests passed.** Both real checkpoints load on CPU with 60,506,624 parameters each, and M3 reuses M2.
+- **37 automated tests passed**, including the original 30 checks. Corpus tests cover verbatim chunking, source integrity, preservation of baseline rows and model reuse across corpus switches. Both real checkpoints load on CPU with 60,506,624 parameters each, and M3 reuses M2.
 - **147/147 retrieval rankings and 441/441 passage excerpts, token counts and truncation flags match** the original logs. Selected complete prompt token IDs also match notebook 04's function.
 - Actual single-question generation matched **4/9 saved outputs** for test IDs 0–2:
 
@@ -126,17 +162,24 @@ The interface was checked on desktop and mobile layouts. CUDA execution has not 
 app.py                        Gradio tabs, read-only experiment views, passage display
 inference.py                  One local engine, two checkpoints, actual generation
 retrieval.py                  Original BM25 and round-robin token allocation
+corpus.py                     Optional corpus construction and integrity checks
 config.py                     Fixed paths and experimental constants
 scripts/prepare_artifacts.py  Safe, repeatable extraction and verification
 scripts/validate_live.py      Separate real-inference reproduction report
+scripts/prepare_expanded_corpus.py  Explicit source download and offline corpus build
+scripts/evaluate_coverage.py  Separate corpus coverage and retrieval diagnostics
+evaluation/                   Development probes without reference answers
+docs/CORPUS_SOURCES.md         Source selection, versions and attribution
 tests/                        Retrieval, inference, extraction and UI checks
 models/m1/                    Extracted M1 checkpoint and training files (ignored)
 models/m2/                    Extracted M2 checkpoint and training files (ignored)
 data/m3/                      Extracted corpus and historical results (ignored)
+data/expanded_sources/        Raw source snapshot and checksums (ignored)
+data/expanded/                Optional corpus and version manifest (ignored)
 artifacts/                    Original ZIPs (untouched, ignored)
 notebooks/                    Original notebooks (untouched)
 ```
 
 ## Limitations
 
-The corpus covers NSW and Commonwealth court decisions and consists of annotated excerpts rather than full judgments. It contains source passages associated with held-out questions; no test questions or answers are indexed. Retrieval performance can therefore be optimistic. Truncation can remove the relevant answer even when retrieval succeeds. The small training set and models can produce repetition, incorrect conclusions and invented statements. Normalized Exact Match, Token F1 and the notebook's word-token ROUGE-L F1 variant measure lexical overlap, not legal correctness. M1 has no saved split hashes, and five selected cases cannot establish general performance. CPU/GPU kernels, batch size and library versions can affect beam-search output. GPU execution requires separate verification on a CUDA machine.
+The original corpus covers NSW and Commonwealth court decisions and consists of annotated excerpts rather than full judgments. The expanded pilot adds full source documents but remains a small, dated selection. Both contain source passages associated with held-out questions; no test questions or answers are indexed. Retrieval performance can therefore be optimistic. Truncation can remove the relevant answer even when retrieval succeeds. The small training set and models can produce repetition, incorrect conclusions and invented statements. Normalized Exact Match, Token F1 and the notebook's word-token ROUGE-L F1 variant measure lexical overlap, not legal correctness. M1 has no saved split hashes, and five selected cases cannot establish general performance. CPU/GPU kernels, batch size and library versions can affect beam-search output. GPU execution requires separate verification on a CUDA machine.

@@ -20,7 +20,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from config import DATA_DIR, MODEL_DIRS
+from config import DATA_DIR, MODEL_DIRS, EXPANDED_DIR, CORPUS_CHOICES
 from inference import ModelLoadingError, get_engine, validate_question
 
 DISCLAIMER = (
@@ -70,6 +70,8 @@ def evidence_html(evidence):
           <h3>Rank {escape(item['rank'])} · {escape(item['citation'])}</h3>
           <p>BM25 score: {float(item['bm25_score']):.6f} · Passage: {escape(item['passage_id'])}</p>
           <p class="source-link">Original source: {link}</p>
+          <p>{escape(item.get('source_name', 'Original experiment'))} · Version: {escape(item.get('source_version', 'Original experiment'))}
+          · Date: {escape(item.get('document_date') or 'Not recorded')} · {escape(item.get('location', 'Original source excerpt'))}</p>
           <p><strong>{int(item['used_tokens'])} / {int(item['full_tokens'])} source tokens supplied</strong>
           · Truncated: {'Yes' if item['truncated'] else 'No'}</p>
           <h4>Actual text supplied to the model</h4>
@@ -84,13 +86,13 @@ def timing(answer):
     return f"{answer.seconds:.2f} s · {answer.input_tokens} input tokens" + (f" · {answer.warning}" if answer.warning else "")
 
 
-def generate_answer(question, artifact_error=""):
+def generate_answer(question, corpus="original", artifact_error=""):
     if artifact_error:
         return "", "", "", artifact_error
     try:
         question = validate_question(question)
-        answer = get_engine().answer(question)
-        return answer.text, timing(answer), evidence_html(answer.evidence), f"Generated on {get_engine().device}."
+        answer = get_engine().answer(question, corpus=corpus)
+        return answer.text, timing(answer), evidence_html(answer.evidence), f"Generated on {get_engine().device}. Corpus: {corpus}."
     except (ValueError, ModelLoadingError) as error:
         return "", "", "", f"Unable to generate: {error}"
     except Exception:
@@ -98,16 +100,16 @@ def generate_answer(question, artifact_error=""):
         return "", "", "", "Generation failed. Check the terminal for details. Try a shorter question or restart with LEGAL_QA_DEVICE=cpu."
 
 
-def compare_models(question, artifact_error=""):
+def compare_models(question, corpus="original", artifact_error=""):
     if artifact_error:
         return ("",) * 7 + (artifact_error,)
     try:
         question = validate_question(question)
-        answers = get_engine().compare(question)
+        answers = get_engine().compare(question, corpus=corpus)
         outputs = []
         for answer in answers:
             outputs.extend([answer.text, timing(answer)])
-        return (*outputs, evidence_html(answers[2].evidence), f"Generated on {get_engine().device}.")
+        return (*outputs, evidence_html(answers[2].evidence), f"Generated on {get_engine().device}. M3 corpus: {corpus}.")
     except (ValueError, ModelLoadingError) as error:
         return ("",) * 7 + (f"Unable to compare: {error}",)
     except Exception:
@@ -180,16 +182,36 @@ def results_tab(artifact_error=""):
     gr.Markdown("### Experimental limitations\n" + LIMITATIONS)
 
 
+def corpus_description(choice):
+    if choice == "original":
+        return "Original experiment: **1,696 passages / 1,690 documents**. Saved metrics apply only to this corpus."
+    try:
+        manifest = json.loads((EXPANDED_DIR / "manifest.json").read_text(encoding="utf-8"))
+        return (f"Expanded pilot: **{manifest['passages']:,} passages / {manifest['documents']:,} documents**, "
+                f"including {manifest['source_documents']} additional source documents. Snapshot: {manifest['created_at'][:10]}. "
+                "Contains dated legislation and judgments; not comprehensive or guaranteed current. "
+                "Original metrics do not apply. Source dates and versions appear with each passage.\n\n"
+                "Sources: [Open Australian Legal Corpus, Isaacus](https://huggingface.co/datasets/isaacus/open-australian-legal-corpus) "
+                "([licence and source notices](https://huggingface.co/datasets/isaacus/open-australian-legal-corpus/blob/ef45e3fec41a960919a31149eee6dab9aa39f725/LICENCE.md)). "
+                "Documents are extracted into text and divided into excerpts. "
+                + manifest["source_manifest"].get("federal_attribution", "")
+                + " [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).")
+    except (OSError, ValueError, KeyError):
+        return "Expanded corpus is not prepared. Run `python scripts/prepare_expanded_corpus.py --download`, then restart the app."
+
+
 def build_app(artifact_error=""):
     with gr.Blocks(title="Australian Legal QA", analytics_enabled=False) as demo:
         gr.Markdown("# Australian Legal QA\nA comparative NLP study · T5 from scratch, fine-tuned T5, and retrieval-augmented generation")
         gr.Markdown(DISCLAIMER, elem_id="disclaimer")
+        corpus_choice = gr.Radio(CORPUS_CHOICES, value="original", label="Retrieval corpus for M3")
+        corpus_status = gr.Markdown(corpus_description("original"))
         if artifact_error:
             gr.Textbox(value=artifact_error, label="Artifact verification failed", interactive=False)
         with gr.Tabs():
             with gr.Tab("Legal Question Answering"):
                 gr.Markdown("## Ask a legal question\nM3 retrieves three legal passages and generates an answer with the fine-tuned M2 checkpoint.")
-                question = gr.Textbox(label="Legal question (English)", placeholder="Enter a question about Australian court decisions…", lines=3, max_length=10000)
+                question = gr.Textbox(label="Legal question (English)", placeholder="Enter a question about Australian law…", lines=3, max_length=10000)
                 with gr.Row():
                     generate = gr.Button("Generate Answer", variant="primary", interactive=not artifact_error)
                     clear = gr.Button("Clear")
@@ -200,7 +222,7 @@ def build_app(artifact_error=""):
                 gr.Markdown("First request loads both checkpoints once. Timing excludes loading and queue wait; M3 includes retrieval, input preparation and generation. CPU generation can take several seconds.")
                 gr.Markdown("### Retrieved legal passages\n" + RETRIEVAL_NOTE)
                 evidence = gr.HTML()
-                event = generate.click(partial(generate_answer, artifact_error=artifact_error), question, [answer, elapsed, evidence, status], api_name="answer", concurrency_id="models", concurrency_limit=1)
+                event = generate.click(partial(generate_answer, artifact_error=artifact_error), [question, corpus_choice], [answer, elapsed, evidence, status], api_name="answer", concurrency_id="models", concurrency_limit=1)
                 clear.click(lambda: ("",) * 5, None, [question, answer, elapsed, evidence, status], cancels=[event], queue=False, api_name=False)
             with gr.Tab("Model Comparison"):
                 gr.Markdown("## Compare the three systems\nOne question, three independently generated answers using the original decoding settings.")
@@ -222,11 +244,14 @@ def build_app(artifact_error=""):
                 gr.Markdown("Timing excludes model loading and queue wait. M3 includes retrieval. Both trained checkpoints used question-only and question-with-context examples during training.")
                 gr.Markdown("### M3 retrieved passages\n" + RETRIEVAL_NOTE)
                 comparison_evidence = gr.HTML()
-                comparison_event = compare.click(partial(compare_models, artifact_error=artifact_error), shared_question, outputs + [comparison_evidence, comparison_status], api_name="compare", concurrency_id="models", concurrency_limit=1)
+                comparison_event = compare.click(partial(compare_models, artifact_error=artifact_error), [shared_question, corpus_choice], outputs + [comparison_evidence, comparison_status], api_name="compare", concurrency_id="models", concurrency_limit=1)
                 comparison_clear.click(lambda: ("",) * 9, None, [shared_question] + outputs + [comparison_evidence, comparison_status], cancels=[comparison_event], queue=False, api_name=False)
             with gr.Tab("Experimental Results"):
                 results_tab(artifact_error)
-        gr.Markdown("Local checkpoints · 1,696 passages / 1,690 documents · Top-k 3 · Input 512 tokens · Output up to 192 tokens · Beam size 4 · No sampling")
+        corpus_choice.change(lambda choice: (corpus_description(choice),) + ("",) * 12,
+                             corpus_choice, [corpus_status, answer, elapsed, evidence, status] + outputs + [comparison_evidence, comparison_status],
+                             cancels=[event, comparison_event], queue=False, api_name=False)
+        gr.Markdown("Local checkpoints · Top-k 3 · Input 512 tokens · Output up to 192 tokens · Beam size 4 · No sampling")
     return demo.queue(default_concurrency_limit=1, max_size=8)
 
 
