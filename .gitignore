@@ -13,6 +13,7 @@ dist/
 /data/
 /artifacts/
 /reports/
+/experiments/
 *.zip
 *.safetensors
 *.pt

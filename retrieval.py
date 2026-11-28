@@ -62,8 +62,8 @@ class LegalRetriever:
         # Do not sort, deduplicate, or index questions, answers, IDs or URLs.
         self.index = BM25((self.corpus.citation + " " + self.corpus.source_text).tolist())
 
-    def retrieve(self, question):
-        return [(self.corpus.iloc[i], score) for i, score in self.index.search(question)]
+    def retrieve(self, question, k=TOP_K):
+        return [(self.corpus.iloc[i], score) for i, score in self.index.search(question, k=k)]
 
 
 class ExpandedRetriever(LegalRetriever):

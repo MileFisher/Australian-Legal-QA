@@ -22,6 +22,8 @@ import pandas as pd
 
 from config import DATA_DIR, MODEL_DIRS, EXPANDED_DIR, CORPUS_CHOICES
 from inference import ModelLoadingError, get_engine, validate_question
+from context_strategies import ContextConfig, STRATEGIES, validation_grid
+from context_views import context_results
 
 DISCLAIMER = (
     "**Academic research demonstration — not legal advice.** These small experimental "
@@ -65,6 +67,11 @@ def evidence_html(evidence):
         parsed = urlparse(url)
         link = (f'<a href="{escape(url)}" target="_blank" rel="noopener noreferrer">{escape(url)}</a>'
                 if parsed.scheme in ("http", "https") and parsed.netloc else escape(url or "Not recorded"))
+        positions = "".join(f"<li>Context position {int(s['context_order'])}: source tokens "
+                            f"[{int(s['token_start'])}, {int(s['token_end'])}), characters "
+                            f"[{int(s['char_start'])}, {int(s['char_end'])})"
+                            + (f" · Chunk BM25: {float(s['chunk_score']):.6f}" if s.get('chunk_score') is not None else "")
+                            + "</li>" for s in item.get("segments", []))
         cards.append(f"""
         <article class="passage">
           <h3>Rank {escape(item['rank'])} · {escape(item['citation'])}</h3>
@@ -74,6 +81,8 @@ def evidence_html(evidence):
           · Date: {escape(item.get('document_date') or 'Not recorded')} · {escape(item.get('location', 'Original source excerpt'))}</p>
           <p><strong>{int(item['used_tokens'])} / {int(item['full_tokens'])} source tokens supplied</strong>
           · Truncated: {'Yes' if item['truncated'] else 'No'}</p>
+          <p>Included in model input: {'Yes' if item['used_tokens'] else 'No'}</p>
+          <ul>{positions}</ul>
           <h4>Actual text supplied to the model</h4>
           <div class="source-text">{escape(item['used_text'])}</div>
           <details><summary>Full source text</summary>
@@ -86,13 +95,39 @@ def timing(answer):
     return f"{answer.seconds:.2f} s · {answer.input_tokens} input tokens" + (f" · {answer.warning}" if answer.warning else "")
 
 
-def generate_answer(question, corpus="original", artifact_error=""):
+def make_context_config(strategy, top_k=3, weights="70/20/10", chunk_tokens=225, overlap_tokens=40):
+    depth = 3 if strategy == "M3-A" else 1 if strategy == "M3-B" else int(top_k)
+    return ContextConfig(strategy, top_k=depth, weights=tuple(float(x) / 100 for x in weights.split("/")),
+                         chunk_tokens=int(chunk_tokens), overlap_tokens=int(overlap_tokens))
+
+
+def configure_strategy(strategy):
+    return (gr.update(value=1 if strategy == "M3-B" else 3, interactive=strategy not in ("M3-A", "M3-B")),
+            gr.update(visible=strategy == "M3-D"), gr.update(visible=strategy == "M3-E"),
+            gr.update(visible=strategy == "M3-E"))
+
+
+def context_evidence_html(answer):
+    context = answer.context
+    details = (f"<p><strong>{html.escape(answer.strategy)}</strong> · "
+               f"{len(context.input_ids)} input tokens · {context.available_context_tokens} context-token budget · "
+               f"{context.unused_tokens} unused tokens</p>"
+               f"<details><summary>Actual decoded model input (EOS excluded from display)</summary>"
+               f"<div class='source-text'>{html.escape(context.prompt_text)}</div></details>")
+    return details + evidence_html(answer.evidence)
+
+
+def generate_answer(question, corpus="original", strategy="M3-A", top_k=3, weights="70/20/10",
+                    chunk_tokens=225, overlap_tokens=40, artifact_error=""):
     if artifact_error:
         return "", "", "", artifact_error
     try:
         question = validate_question(question)
-        answer = get_engine().answer(question, corpus=corpus)
-        return answer.text, timing(answer), evidence_html(answer.evidence), f"Generated on {get_engine().device}. Corpus: {corpus}."
+        config = make_context_config(strategy, top_k, weights, chunk_tokens, overlap_tokens)
+        answer = get_engine().answer_context(question, config, corpus=corpus)
+        label = "Original baseline" if strategy == "M3-A" and corpus == "original" else "Experimental configuration"
+        status = f"Generated on {get_engine().device}. Corpus: {corpus}. Strategy: {strategy}. {label}."
+        return answer.text, timing(answer), context_evidence_html(answer), status + (" " + answer.warning if answer.warning else "")
     except (ValueError, ModelLoadingError) as error:
         return "", "", "", f"Unable to generate: {error}"
     except Exception:
@@ -109,12 +144,37 @@ def compare_models(question, corpus="original", artifact_error=""):
         outputs = []
         for answer in answers:
             outputs.extend([answer.text, timing(answer)])
-        return (*outputs, evidence_html(answers[2].evidence), f"Generated on {get_engine().device}. M3 corpus: {corpus}.")
+        warning = " All retrieved BM25 scores are zero; results may be unrelated." if all(e["bm25_score"] <= 0 for e in answers[2].evidence) else ""
+        return (*outputs, evidence_html(answers[2].evidence), f"Generated on {get_engine().device}. M3 corpus: {corpus}." + warning)
     except (ValueError, ModelLoadingError) as error:
         return ("",) * 7 + (f"Unable to compare: {error}",)
     except Exception:
         logging.exception("Comparison failed")
         return ("",) * 7 + ("Comparison failed. Check the terminal for details. Try a shorter question or restart with LEGAL_QA_DEVICE=cpu.",)
+
+
+def compare_context_answers(question, corpus, names, artifact_error=""):
+    if artifact_error:
+        return "", artifact_error
+    try:
+        question = validate_question(question)
+        grid = validation_grid()
+        names = ["M3-A"] + [name for name in dict.fromkeys(names or []) if name != "M3-A"]
+        if any(name not in grid for name in names):
+            raise ValueError("Choose a listed context configuration.")
+        answers = get_engine().compare_contexts(question, [grid[name] for name in names], corpus)
+        parts = []
+        for name, answer in zip(names, answers):
+            parts.append(f"<section class='passage'><h3>{html.escape(name)}</h3>"
+                         f"<div class='source-text'>{html.escape(answer.text)}</div>"
+                         f"<p>{html.escape(timing(answer))}</p><details><summary>Input and evidence</summary>"
+                         + context_evidence_html(answer) + "</details></section>")
+        return "".join(parts), f"Generated {len(answers)} M3 configurations on {get_engine().device}. Corpus: {corpus}. Live answers have no reference-based scores."
+    except (ValueError, ModelLoadingError) as error:
+        return "", f"Unable to compare contexts: {error}"
+    except Exception:
+        logging.exception("Context comparison failed")
+        return "", "Context comparison failed. Check the terminal for details."
 
 
 def load_results():
@@ -210,8 +270,21 @@ def build_app(artifact_error=""):
             gr.Textbox(value=artifact_error, label="Artifact verification failed", interactive=False)
         with gr.Tabs():
             with gr.Tab("Legal Question Answering"):
-                gr.Markdown("## Ask a legal question\nM3 retrieves three legal passages and generates an answer with the fine-tuned M2 checkpoint.")
+                gr.Markdown("## Ask a legal question\nM3 retrieves legal passages and generates an answer with the fine-tuned M2 checkpoint.")
                 question = gr.Textbox(label="Legal question (English)", placeholder="Enter a question about Australian law…", lines=3, max_length=10000)
+                with gr.Accordion("Advanced retrieval configuration", open=False):
+                    strategy_choice = gr.Dropdown([(f"{key} · {name}", key) for key, name in STRATEGIES.items()],
+                                                  value="M3-A", label="Context selection strategy")
+                    with gr.Row():
+                        depth = gr.Dropdown([1, 2, 3], value=3, label="Retrieval depth (Top-k)", interactive=False)
+                        gr.Number(value=512, label="Maximum input tokens (fixed for this study)", interactive=False)
+                    weights = gr.Dropdown(["70/20/10", "60/30/10", "80/15/5"], value="70/20/10", label="Rank weights (%)", visible=False)
+                    with gr.Row():
+                        chunk_tokens = gr.Dropdown([200, 225, 250], value=225, label="Chunk size (tokens)", visible=False)
+                        overlap_tokens = gr.Dropdown([30, 40, 50], value=40, label="Chunk overlap (tokens)", visible=False)
+                    gr.Markdown("M3-A preserves the original top-three round-robin baseline. Other configurations are experimental. "
+                                "The controlled evaluation uses the original corpus; custom settings and expanded-corpus combinations may be **Not evaluated**. "
+                                "Longer inputs are not evaluated.")
                 with gr.Row():
                     generate = gr.Button("Generate Answer", variant="primary", interactive=not artifact_error)
                     clear = gr.Button("Clear")
@@ -222,8 +295,13 @@ def build_app(artifact_error=""):
                 gr.Markdown("First request loads both checkpoints once. Timing excludes loading and queue wait; M3 includes retrieval, input preparation and generation. CPU generation can take several seconds.")
                 gr.Markdown("### Retrieved legal passages\n" + RETRIEVAL_NOTE)
                 evidence = gr.HTML()
-                event = generate.click(partial(generate_answer, artifact_error=artifact_error), [question, corpus_choice], [answer, elapsed, evidence, status], api_name="answer", concurrency_id="models", concurrency_limit=1)
+                event = generate.click(partial(generate_answer, artifact_error=artifact_error),
+                    [question, corpus_choice, strategy_choice, depth, weights, chunk_tokens, overlap_tokens],
+                    [answer, elapsed, evidence, status], api_name="answer", concurrency_id="models", concurrency_limit=1)
                 clear.click(lambda: ("",) * 5, None, [question, answer, elapsed, evidence, status], cancels=[event], queue=False, api_name=False)
+                strategy_choice.change(configure_strategy, strategy_choice, [depth, weights, chunk_tokens, overlap_tokens], queue=False, api_name=False)
+                for control in (strategy_choice, depth, weights, chunk_tokens, overlap_tokens):
+                    control.change(lambda: ("",) * 4, None, [answer, elapsed, evidence, status], cancels=[event], queue=False, api_name=False)
             with gr.Tab("Model Comparison"):
                 gr.Markdown("## Compare the three systems\nOne question, three independently generated answers using the original decoding settings.")
                 shared_question = gr.Textbox(label="Shared legal question (English)", lines=3, max_length=10000)
@@ -246,12 +324,26 @@ def build_app(artifact_error=""):
                 comparison_evidence = gr.HTML()
                 comparison_event = compare.click(partial(compare_models, artifact_error=artifact_error), [shared_question, corpus_choice], outputs + [comparison_evidence, comparison_status], api_name="compare", concurrency_id="models", concurrency_limit=1)
                 comparison_clear.click(lambda: ("",) * 9, None, [shared_question] + outputs + [comparison_evidence, comparison_status], cancels=[comparison_event], queue=False, api_name=False)
+                gr.Markdown("## Compare M3 context strategies\nUse the shared question above. M3-A is always generated as the baseline; "
+                            "the selected alternatives reuse the same M2 checkpoint. The three-model comparison above retains M3-A.")
+                context_choices = gr.CheckboxGroup([name for name in validation_grid() if name != "M3-A"],
+                    value=["M3-B", "M3-C", "M3-D-70-20-10", "M3-E-225-40"], label="Alternative M3 configurations")
+                context_compare = gr.Button("Compare Context Strategies", interactive=not artifact_error)
+                context_status = gr.Textbox(label="Context comparison status", interactive=False)
+                context_comparison = gr.HTML()
+                context_event = context_compare.click(partial(compare_context_answers, artifact_error=artifact_error),
+                    [shared_question, corpus_choice, context_choices], [context_comparison, context_status],
+                    api_name="compare_contexts", concurrency_id="models", concurrency_limit=1)
+                comparison_clear.click(lambda: ("", ""), None, [context_comparison, context_status], cancels=[context_event], queue=False, api_name=False)
+                context_choices.change(lambda: ("", ""), None, [context_comparison, context_status], cancels=[context_event], queue=False, api_name=False)
             with gr.Tab("Experimental Results"):
                 results_tab(artifact_error)
-        corpus_choice.change(lambda choice: (corpus_description(choice),) + ("",) * 12,
-                             corpus_choice, [corpus_status, answer, elapsed, evidence, status] + outputs + [comparison_evidence, comparison_status],
-                             cancels=[event, comparison_event], queue=False, api_name=False)
-        gr.Markdown("Local checkpoints · Top-k 3 · Input 512 tokens · Output up to 192 tokens · Beam size 4 · No sampling")
+                if not artifact_error:
+                    context_results()
+        corpus_choice.change(lambda choice: (corpus_description(choice),) + ("",) * 14,
+                             corpus_choice, [corpus_status, answer, elapsed, evidence, status] + outputs + [comparison_evidence, comparison_status, context_comparison, context_status],
+                             cancels=[event, comparison_event, context_event], queue=False, api_name=False)
+        gr.Markdown("Local checkpoints · Input 512 tokens · Output up to 192 tokens · Beam size 4 · No sampling")
     return demo.queue(default_concurrency_limit=1, max_size=8)
 
 

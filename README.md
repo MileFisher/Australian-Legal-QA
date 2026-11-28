@@ -89,6 +89,53 @@ For a fresh download, use new `--sources` and `--output` directories. Inspect th
 
 The six development probes in `evaluation/coverage_questions.json` cover employment, privacy, tenancy and consumer law. In this snapshot, the original corpus contains **0 of the 4 distinct target Acts**; the expanded corpus contains **2 of 4**. The target Act appears in the top three passages for **4 of 6 questions** in expanded mode, compared with **0 of 6** in original mode. These are document-presence diagnostics, not answer accuracy or verified passage relevance. For example, the correction question retrieves credit-reporting provisions rather than the requested general privacy principle. Tenancy and consumer legislation remain absent. The report preserves supplied excerpts for review and does not recalculate historical metrics.
 
+## Context selection study
+
+The original M3 input builder remains available as **M3-A**. The QA tab's **Advanced retrieval configuration** adds four alternatives; the Model Comparison tab also has a separate **Compare Context Strategies** action. All use the same loaded M2 model and real inference. The original three-model comparison retains M3-A.
+
+| Configuration | Context construction |
+| --- | --- |
+| M3-A | Original top-three round-robin allocation and passage prefixes |
+| M3-B | Top passage only, using the available context budget |
+| M3-C | Allocate by rank; omit passages receiving no tokens and their separators |
+| M3-D | Rank weights, with unused capacity redistributed deterministically |
+| M3-E | BM25-ranked chunks from the retrieved passages, with overlapping token spans removed |
+
+The main experiment fixes the original corpus, M2 checkpoint, tokenizer, BM25 parameters, input limit of 512 tokens and original decoding settings. M3-D gives each participating passage one token, then distributes the remaining capacity proportionally using largest remainders and rank-order ties. Its default weights are 70/20/10, with 60/30/10 and 80/15/5 also evaluated. M3-E prefers paragraph boundaries, uses original token coordinates and records both token and character offsets. Chunk BM25 uses source text only. The UI identifies omitted passages, selected spans, actual decoded model input and all-zero retrieval scores. Such scores do not change the baseline's original ordering.
+
+The audit is in [docs/context_selection_audit.md](docs/context_selection_audit.md). It independently confirms that 137 of 147 original gold passages were truncated, despite a 100% gold-passage Hit@3. This motivates context experiments without establishing that any alternative will improve answer quality.
+
+Recover the exact original splits from the EDA export, whose default location is beside the repository:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/prepare_context_data.py --archive "..\legal_qa_output.zip"
+```
+
+Alternatively supply `--prepared PATH` containing the original `train.csv`, `validation.csv` and `test.csv`. Recovery verifies all three SHA-256 hashes against M2's saved training configuration before publishing anything to `data/context_splits/`. A different split is rejected, never silently substituted.
+
+Run a short validation-only smoke check, then the full study:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/evaluate_context_strategies.py --stage smoke --device cpu
+.\.venv\Scripts\python.exe scripts/evaluate_context_strategies.py --stage all --device cpu
+```
+
+The predeclared validation grid contains M3-A, M3-B, rank priority at depths two and three, three rank-weight settings, and chunk size/overlap pairs 200/30, 225/40 and 250/50. All ten configurations run on all **146 validation questions**. Selection maximizes validation Token F1, then Exact Match, then ROUGE-L; remaining ties follow the grid order. The pipeline then evaluates M3-A and one selected configuration from each alternative family on all **147 test questions**. A smoke run cannot select configurations. The existing test set has already been examined during development and is not an untouched external benchmark.
+
+Use `--stage validation` and `--stage test` to run phases separately. The test stage requires a completed, matching validation report. Use `--resume` after an interruption; it checks input, source-code, configuration and runtime identity and skips already recorded generations. If any of these have changed, choose a new `--output-root` instead. Do not edit a run's manifest to bypass the check. Completion is published only after charts and case packets have been written.
+
+Outputs are written under `experiments/m3_context_selection/`, separately from the original artifacts and excluded from Git:
+
+- `validation/` and `test/`: `plan.json`, per-question `predictions.jsonl`, calculated `results.json`, and answer-quality, token-allocation, truncation, latency and paired-change charts.
+- `selection.json`: validation-selected configurations, recommendation and validation-report fingerprint.
+- `test/qualitative_cases.json`: IDs 54, 74, 84, 125 and 143, with references, historical M2/M3 predictions, new predictions, exact input IDs, source spans and allocations.
+
+Answer metrics use notebook 04's original normalization, token F1 and word-token LCS ROUGE-L implementations. All percentages and paired changes are calculated from actual generated predictions. Hit@1/3 and MRR@3 describe the fixed top-three BM25 diagnostic pool; configured retrieval depth and supplied-gold metrics are reported separately. Gold truncation is conditional on supplying a gold passage; omitted passages are counted separately. Non-gold and lower-ranked passages are not automatically irrelevant. Paired bootstrap intervals use 2,000 resamples with seed 42.
+
+Latency is measured for the instrumented pipeline at batch size one, with a common warm-up and deterministic rotation of configuration order. It excludes loading, queueing, scoring and report writing. Context construction includes source-offset bookkeeping; M3-A additionally calls the unchanged compatibility builder, so this is not a benchmark of an optimized standalone allocator. Generation includes padding, device transfer and decoding. GPU timing synchronizes the device; peak allocated memory includes loaded models and is `null` on CPU. Longer 768/1,024-token inputs are not evaluated or enabled.
+
+For GPU execution, use `--device cuda` with a CUDA-enabled PyTorch installation, or run [notebook 05](notebooks/05-m3-context-selection-ablation.ipynb) on Kaggle. The notebook preserves Kaggle's CUDA PyTorch, invokes the same scripts and exports the complete experiment directory. It includes no training or external LLM calls. CPU generation is supported, but the full grid can take substantial time. A restarted Gradio app loads only verified reports; missing or invalid reports are labelled **Not evaluated**. A qualitative narrative is shown only when it matches the exact prediction-file fingerprint.
+
 ## Reproduction details
 
 The retrieval and input builder are ports of notebook 04, cells 6 and 8:
@@ -134,8 +181,8 @@ The live validator runs all three systems on test IDs **0, 1, 2** plus two custo
 
 Local verification used Python **3.12.0**, PyTorch **2.12.0+cpu**, Transformers **5.20.2** and tokenizers **0.23.1**.
 
-- **37 automated tests passed**, including the original 30 checks. Corpus tests cover verbatim chunking, source integrity, preservation of baseline rows and model reuse across corpus switches. Both real checkpoints load on CPU with 60,506,624 parameters each, and M3 reuses M2.
-- **147/147 retrieval rankings and 441/441 passage excerpts, token counts and truncation flags match** the original logs. Selected complete prompt token IDs also match notebook 04's function.
+- **81 automated tests passed**, preserving all 37 previous tests. New checks cover A–E strategies, all original prompt IDs, displayed evidence, metric parity, validation-only selection, interrupted-run recovery, report integrity and UI routing. Both real checkpoints load on CPU with 60,506,624 parameters each, and all M3 strategies reuse M2.
+- **147/147 retrieval rankings and 441/441 passage excerpts, token counts and truncation flags match** the original logs. All 147 complete M3-A prompt token sequences also match notebook 04's function.
 - Actual single-question generation matched **4/9 saved outputs** for test IDs 0–2:
 
 | Test ID | M1 exact match to saved output | M2 | M3 |
@@ -163,11 +210,16 @@ app.py                        Gradio tabs, read-only experiment views, passage d
 inference.py                  One local engine, two checkpoints, actual generation
 retrieval.py                  Original BM25 and round-robin token allocation
 corpus.py                     Optional corpus construction and integrity checks
+context_strategies.py         Baseline wrapper and alternative context algorithms
+evaluation.py                 Verified split loading, original metrics and paired analysis
+context_views.py              Read-only context experiment views
 config.py                     Fixed paths and experimental constants
 scripts/prepare_artifacts.py  Safe, repeatable extraction and verification
 scripts/validate_live.py      Separate real-inference reproduction report
 scripts/prepare_expanded_corpus.py  Explicit source download and offline corpus build
 scripts/evaluate_coverage.py  Separate corpus coverage and retrieval diagnostics
+scripts/prepare_context_data.py  Verified recovery of the original dataset splits
+scripts/evaluate_context_strategies.py  Validation selection and controlled test evaluation
 evaluation/                   Development probes without reference answers
 docs/CORPUS_SOURCES.md         Source selection, versions and attribution
 tests/                        Retrieval, inference, extraction and UI checks
@@ -178,6 +230,8 @@ data/expanded_sources/        Raw source snapshot and checksums (ignored)
 data/expanded/                Optional corpus and version manifest (ignored)
 artifacts/                    Original ZIPs (untouched, ignored)
 notebooks/                    Original notebooks (untouched)
+notebooks/05-m3-context-selection-ablation.ipynb  Kaggle evaluation driver
+experiments/                  New predictions, measurements and charts (ignored)
 ```
 
 ## Limitations

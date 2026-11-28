@@ -14,6 +14,7 @@ from transformers import AutoTokenizer, T5ForConditionalGeneration
 
 from config import GENERATION_KWARGS, MAX_INPUT_LENGTH, MAX_QUESTION_CHARACTERS, MODEL_DIRS
 from retrieval import LegalRetriever, ExpandedRetriever, build_rag_input
+from context_strategies import ContextConfig, select_context
 
 
 class ModelLoadingError(RuntimeError):
@@ -38,6 +39,10 @@ class Answer:
     evidence: list = field(default_factory=list)
     warning: str = ""
     corpus: str = "original"
+    strategy: str = "M3-A"
+    context: object = None
+    latencies: dict = field(default_factory=dict)
+    peak_gpu_memory_bytes: int | None = None
 
 
 class LegalQA:
@@ -99,22 +104,52 @@ class LegalQA:
         warning = "Question-only input was truncated to 512 tokens." if len(full_ids) > MAX_INPUT_LENGTH else ""
         return ids, [], warning
 
+    def _generate(self, model, ids):
+        inputs = self.tokenizer.pad(
+            [{"input_ids": ids, "attention_mask": [1] * len(ids)}],
+            padding=True, return_tensors="pt",
+        ).to(self.device)
+        with torch.inference_mode():
+            output = model.generate(**inputs, **GENERATION_KWARGS)
+        return self.tokenizer.decode(output[0], skip_special_tokens=True)
+
     def _answer(self, question, system, corpus="original"):
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         start = time.perf_counter()
         ids, evidence, warning = self._prepare(question, system, corpus)
-        inputs = self.tokenizer.pad(
-            [{"input_ids": ids, "attention_mask": [1] * len(ids)}],
-            padding=True, return_tensors="pt",
-        ).to(self.device)
         model = self.m3_model if system == "M3" else self.models[system]
-        with torch.inference_mode():
-            output = model.generate(**inputs, **GENERATION_KWARGS)
-        text = self.tokenizer.decode(output[0], skip_special_tokens=True)
+        text = self._generate(model, ids)
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         return Answer(system, text, time.perf_counter() - start, len(ids), evidence, warning, corpus)
+
+    def answer_context(self, question, config=None, corpus="original"):
+        """Profile one M3 strategy using the same M2 instance and generation path."""
+        question = validate_question(question)
+        config = config or ContextConfig()
+        with self._lock:
+            retriever = self.get_retriever(corpus)
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+                torch.cuda.reset_peak_memory_stats(self.device)
+            start = time.perf_counter()
+            hits = retriever.retrieve(question, k=config.top_k)
+            retrieved = time.perf_counter()
+            context = select_context(question, hits, self.tokenizer, config)
+            constructed = time.perf_counter()
+            text = self._generate(self.m3_model, context.input_ids)
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            finished = time.perf_counter()
+            latencies = dict(retrieval=retrieved - start, context=constructed - retrieved,
+                             generation=finished - constructed, total=finished - start)
+            peak = torch.cuda.max_memory_allocated(self.device) if self.device.type == "cuda" else None
+            return Answer("M3", text, latencies["total"], len(context.input_ids), context.evidence,
+                          context.warning, corpus, config.strategy, context, latencies, peak)
+
+    def compare_contexts(self, question, configs, corpus="original"):
+        return [self.answer_context(question, config, corpus) for config in configs]
 
     def answer(self, question, system="M3", corpus="original"):
         question = validate_question(question)
