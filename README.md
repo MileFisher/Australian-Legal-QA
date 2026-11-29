@@ -150,6 +150,14 @@ Latency is measured for the instrumented pipeline at batch size one, with a comm
 
 For GPU execution, use `--device cuda` with a CUDA-enabled PyTorch installation, or run [notebook 05](notebooks/05-m3-context-selection-ablation.ipynb) on Kaggle. The notebook preserves Kaggle's CUDA PyTorch, invokes the same scripts and exports the complete experiment directory. It includes no training or external LLM calls. CPU generation is supported, but the full grid can take substantial time. A restarted Gradio app loads only verified reports; missing or invalid reports are labelled **Not evaluated**. Validation and test must have matching provenance and selected configurations, including when importing a Kaggle run. A qualitative narrative is shown only when it matches the exact prediction-file fingerprint.
 
+## Semantic, completeness and grounding evaluation
+
+The saved-answer extension scores all **2,636 benchmark predictions** without repeating QA inference. With the recorded BGE-small BERTScore configuration, M3-B leads validation (F1 **0.81709**) and scores **0.81761** on test versus **0.75820** for reproduced M3-A. This supports retaining the original validation-selected strategy, but does not establish completeness or legal accuracy.
+
+The Results tab separates lexical, semantic, completeness and grounding panels, including evaluated sample sizes. Factual Correctness is excluded as requested. Completeness, faithfulness and evidence sufficiency remain **Not evaluated** because no judge is configured; independent manual comparisons are also unavailable. A blinded, structured evaluator adapter and 156-record review packet are prepared for optional use.
+
+See [evaluation methods, commands, measured results and limitations](docs/answer_quality_evaluation.md), [numeric summaries](docs/answer_quality_summary.csv), and [the seven-case semantic comparison](docs/answer_quality_cases.csv). Optional dependencies are in `requirements-evaluation.txt`; raw QA/evaluator outputs stay excluded from Git. Existing experiment files and model checkpoints are unchanged.
+
 ## Reproduction details
 
 The retrieval and input builder are ports of notebook 04, cells 6 and 8:

@@ -1,0 +1,2 @@
+# Optional; installed separately to preserve the original runtime dependencies.
+bert-score==0.3.13

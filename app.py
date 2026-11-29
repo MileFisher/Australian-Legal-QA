@@ -340,6 +340,8 @@ def build_app(artifact_error=""):
                 results_tab(artifact_error)
                 if not artifact_error:
                     context_results()
+                    from quality_views import quality_results
+                    quality_results()
         corpus_choice.change(lambda choice: (corpus_description(choice),) + ("",) * 14,
                              corpus_choice, [corpus_status, answer, elapsed, evidence, status] + outputs + [comparison_evidence, comparison_status, context_comparison, context_status],
                              cancels=[event, comparison_event, context_event], queue=False, api_name=False)
